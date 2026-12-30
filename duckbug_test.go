@@ -291,6 +291,42 @@ func TestDuckBuildsTransactionPayload(t *testing.T) {
 	}
 }
 
+func TestTransactionSetName(t *testing.T) {
+	t.Parallel()
+
+	provider := &captureProvider{}
+	duck := duckbug.NewDuck(duckbug.Config{
+		Providers: []duckbug.Provider{provider},
+		Pond: pond.New(pond.Config{
+			EnvProvider: func() map[string]string { return nil },
+		}),
+	})
+
+	var nilTx *duckbug.Transaction
+	if got := nilTx.SetName("POST /ignored"); got != nil {
+		t.Fatalf("expected nil transaction to stay nil, got %#v", got)
+	}
+
+	tx := duck.StartTransaction("POST /raw/path", "http.server")
+	tx.SetName("   ")
+	if got := tx.Name(); got != "POST /raw/path" {
+		t.Fatalf("expected blank SetName to be ignored, got %q", got)
+	}
+
+	tx.SetName("  POST /ingest/{projectID}:{key}/errors  ")
+	if got := tx.Name(); got != "POST /ingest/{projectID}:{key}/errors" {
+		t.Fatalf("unexpected transaction name: %q", got)
+	}
+
+	tx.Finish("ok")
+	duck.CaptureTransaction(tx)
+
+	event := provider.LastEvent(t)
+	if got := event.Payload["transaction"]; got != "POST /ingest/{projectID}:{key}/errors" {
+		t.Fatalf("unexpected captured transaction name: %#v", got)
+	}
+}
+
 func TestNewProvidesShortDefaultSetup(t *testing.T) {
 	t.Parallel()
 

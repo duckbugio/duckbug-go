@@ -231,6 +231,41 @@ handler := duckbughttp.Middleware(
 }))
 ```
 
+### Route templates and path redaction (`chi`)
+
+By default, handled 5xx error messages, `details["path"]`, transaction names, and request URLs use `r.URL.Path`. If your routes contain high-cardinality parameters or secrets (such as `/ingest/{projectID}:{key}/errors`), pass `WithPathTemplate` so DuckBug records the route pattern instead of raw path values. With `chi`, register the middleware via `r.Use(...)` so `chi.RouteContext(r.Context()).RoutePattern()` is populated after `next.ServeHTTP` returns.
+
+You can also pass `WithPathRedactor` as a fallback for requests without a matched route pattern (for example, unmatched routes or logs emitted before routing completes):
+
+```go
+import (
+    "net/http"
+    "regexp"
+
+    duckbughttp "github.com/duckbugio/duckbug-go/integrations/nethttp"
+    "github.com/go-chi/chi/v5"
+)
+
+var ingestPathSecret = regexp.MustCompile(`^(/ingest/)[^/]+(/.*)$`)
+
+r := chi.NewRouter()
+r.Use(duckbughttp.Middleware(
+    duck,
+    duckbughttp.WithProductionDefaults(),
+    duckbughttp.WithPathTemplate(func(r *http.Request) string {
+        if rctx := chi.RouteContext(r.Context()); rctx != nil {
+            return rctx.RoutePattern()
+        }
+        return ""
+    }),
+    duckbughttp.WithPathRedactor(func(path string) string {
+        return ingestPathSecret.ReplaceAllString(path, "${1}[redacted]${2}")
+    }),
+))
+
+r.Post("/ingest/{projectID}:{key}/errors", ingestErrorsHandler)
+```
+
 ## Provider options
 
 The first-party DuckBug provider supports:
