@@ -63,33 +63,64 @@ func Middleware(duck *duckbug.Duck, options ...Option) func(http.Handler) http.H
 				return
 			}
 
-			reqCtx := buildRequestContext(r, config)
+			preOverride, hasPreOverride := pathOverride(r, config)
+			reqCtx := buildRequestContext(r, config, preOverride, hasPreOverride)
 			ctx := pond.WithRequestContext(r.Context(), reqCtx)
 			r = r.WithContext(ctx)
 
 			tracker := newResponseWriterTracker(w, config)
-			tx := startTransaction(duck, r, config)
+			tx := startTransaction(duck, r, config, preOverride, hasPreOverride)
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					postCtx := contextWithResolvedURL(r, reqCtx, config)
-					if duck != nil && config.CapturePanics {
+					capturePanic := duck != nil && config.CapturePanics
+					captureTx := duck != nil && tx != nil
+
+					var postCtx context.Context
+					var postPath string
+					if capturePanic || captureTx {
+						postOverride, hasPostOverride := pathOverride(r, config)
+						postCtx = contextWithResolvedURL(r, reqCtx, postOverride, hasPostOverride)
+						if captureTx {
+							postPath = resolvePath(r, postOverride, hasPostOverride)
+						}
+					}
+
+					if capturePanic {
 						duck.QuackRecoveredPanicContext(postCtx, recovered, "nethttp_middleware")
 					}
 					if config.Repanic {
-						captureTransaction(duck, r, postCtx, tracker.responseStatus(false), tx, true, config)
+						if captureTx {
+							captureTransaction(duck, r, postCtx, tracker.responseStatus(false), tx, postPath)
+						}
 						panic(recovered)
 					}
 					if !tracker.wroteHeader && !tracker.hijacked {
 						http.Error(tracker.writer, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 					}
-					captureTransaction(duck, r, postCtx, tracker.responseStatus(false), tx, true, config)
+					if captureTx {
+						captureTransaction(duck, r, postCtx, tracker.responseStatus(false), tx, postPath)
+					}
 				}
 			}()
 
 			next.ServeHTTP(tracker.writer, r)
-			postCtx := contextWithResolvedURL(r, reqCtx, config)
-			captureHandled5xx(duck, r, postCtx, tracker, config)
-			captureTransaction(duck, r, postCtx, tracker.responseStatus(true), tx, false, config)
+
+			statusCode := tracker.responseStatus(true)
+			capture5xx := shouldCaptureHandled5xx(duck, tracker, config)
+			captureTx := duck != nil && tx != nil && shouldCaptureTransaction(config.TransactionSampleRate, statusCode)
+			if !capture5xx && !captureTx {
+				return
+			}
+
+			postOverride, hasPostOverride := pathOverride(r, config)
+			postCtx := contextWithResolvedURL(r, reqCtx, postOverride, hasPostOverride)
+			postPath := resolvePath(r, postOverride, hasPostOverride)
+			if capture5xx {
+				captureHandled5xx(duck, r, postCtx, tracker, postPath)
+			}
+			if captureTx {
+				captureTransaction(duck, r, postCtx, statusCode, tx, postPath)
+			}
 		})
 	}
 }
@@ -175,7 +206,15 @@ func WithSkipRequest(fn func(*http.Request) bool) Option {
 // WithPathTemplate configures a resolver for the matched route template
 // (for example, chi.RouteContext(r.Context()).RoutePattern()). When it returns
 // a non-empty value, that template replaces the raw URL path in handled 5xx
-// error messages, details["path"], transaction names/context, and request URLs.
+// error messages, details["path"], transaction names/context, and middleware
+// request URLs (handled 5xx errors, recovered panics, and transactions).
+//
+// Because RequestContext.URL is captured on r.Context() before next.ServeHTTP
+// runs, for routers that populate the route pattern during next.ServeHTTP
+// (such as chi with r.Use), WithPathTemplate alone does not rewrite the URL
+// seen by LogContext, QuackContext, or slog calls inside matched handlers.
+// Pass WithPathRedactor as well to redact secrets in those events and on
+// unmatched routes.
 func WithPathTemplate(fn func(*http.Request) string) Option {
 	return func(config *Config) {
 		config.PathTemplate = fn
@@ -183,7 +222,9 @@ func WithPathTemplate(fn func(*http.Request) string) Option {
 }
 
 // WithPathRedactor configures a fallback redactor for raw URL paths when
-// PathTemplate is not set or returns an empty string.
+// PathTemplate is not set or returns an empty string, including unmatched
+// routes and pre-routing RequestContext.URL values used by LogContext,
+// QuackContext, or slog calls inside handlers.
 func WithPathRedactor(fn func(string) string) Option {
 	return func(config *Config) {
 		config.PathRedactor = fn
@@ -221,12 +262,18 @@ func shouldIgnoreRequest(r *http.Request, config Config) bool {
 	return false
 }
 
-func startTransaction(duck *duckbug.Duck, r *http.Request, config Config) *duckbug.Transaction {
+func startTransaction(
+	duck *duckbug.Duck,
+	r *http.Request,
+	config Config,
+	overridePath string,
+	hasOverride bool,
+) *duckbug.Transaction {
 	if duck == nil || !config.CaptureTransactions || isWebsocketRequest(r) {
 		return nil
 	}
 
-	path := resolvePath(r, config)
+	path := resolvePath(r, overridePath, hasOverride)
 	method := requestMethod(r)
 	userAgent := requestUserAgent(r)
 
@@ -245,17 +292,12 @@ func captureTransaction(
 	ctx context.Context,
 	statusCode int,
 	tx *duckbug.Transaction,
-	force bool,
-	config Config,
+	path string,
 ) {
 	if duck == nil || tx == nil {
 		return
 	}
-	if !force && !shouldCaptureTransaction(config.TransactionSampleRate, statusCode) {
-		return
-	}
 
-	path := resolvePath(r, config)
 	method := requestMethod(r)
 	userAgent := requestUserAgent(r)
 	tx.SetName(method + " " + path)
@@ -272,18 +314,21 @@ func captureTransaction(
 	duck.CaptureTransactionContext(ctx, tx)
 }
 
+func shouldCaptureHandled5xx(duck *duckbug.Duck, tracker *responseWriterTracker, config Config) bool {
+	return duck != nil && tracker != nil && config.CaptureHandled5xx && tracker.statusCode >= http.StatusInternalServerError
+}
+
 func captureHandled5xx(
 	duck *duckbug.Duck,
 	r *http.Request,
 	ctx context.Context,
 	tracker *responseWriterTracker,
-	config Config,
+	path string,
 ) {
-	if duck == nil || tracker == nil || !config.CaptureHandled5xx || tracker.statusCode < http.StatusInternalServerError {
+	if duck == nil || tracker == nil {
 		return
 	}
 	method := requestMethod(r)
-	path := resolvePath(r, config)
 	userAgent := requestUserAgent(r)
 	responseBody := tracker.responseSnippet()
 	responseMessage := extractResponseMessage(responseBody)
@@ -369,10 +414,15 @@ func isWebsocketRequest(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
 }
 
-func buildRequestContext(r *http.Request, config Config) pond.RequestContext {
+func buildRequestContext(
+	r *http.Request,
+	config Config,
+	overridePath string,
+	hasOverride bool,
+) pond.RequestContext {
 	return pond.RequestContext{
 		IP:          clientIP(r),
-		URL:         requestURL(r, config),
+		URL:         requestURL(r, overridePath, hasOverride),
 		Method:      strings.TrimSpace(r.Method),
 		Headers:     headersToMap(r.Header),
 		QueryParams: valuesToMap(r.URL.Query()),
@@ -381,14 +431,19 @@ func buildRequestContext(r *http.Request, config Config) pond.RequestContext {
 	}
 }
 
-func contextWithResolvedURL(r *http.Request, reqCtx pond.RequestContext, config Config) context.Context {
+func contextWithResolvedURL(
+	r *http.Request,
+	reqCtx pond.RequestContext,
+	overridePath string,
+	hasOverride bool,
+) context.Context {
 	if r == nil {
 		return context.Background()
 	}
-	if config.PathTemplate == nil && config.PathRedactor == nil {
+	if !hasOverride {
 		return r.Context()
 	}
-	updatedURL := requestURL(r, config)
+	updatedURL := requestURL(r, overridePath, true)
 	if updatedURL == reqCtx.URL {
 		return r.Context()
 	}
@@ -415,9 +470,9 @@ func pathOverride(r *http.Request, config Config) (string, bool) {
 	return "", false
 }
 
-func resolvePath(r *http.Request, config Config) string {
-	if overridden, ok := pathOverride(r, config); ok {
-		return overridden
+func resolvePath(r *http.Request, overridePath string, hasOverride bool) string {
+	if hasOverride {
+		return overridePath
 	}
 	if r != nil && r.URL != nil {
 		if path := strings.TrimSpace(r.URL.Path); path != "" {
@@ -475,7 +530,7 @@ func clientIP(r *http.Request) string {
 	return ""
 }
 
-func requestURL(r *http.Request, config Config) string {
+func requestURL(r *http.Request, overridePath string, hasOverride bool) string {
 	if r == nil || r.URL == nil {
 		return ""
 	}
@@ -489,7 +544,7 @@ func requestURL(r *http.Request, config Config) string {
 		}
 	}
 
-	if overridePath, ok := pathOverride(r, config); ok {
+	if hasOverride {
 		return formatRequestURLWithPath(r, scheme, overridePath)
 	}
 

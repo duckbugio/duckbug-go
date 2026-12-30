@@ -235,7 +235,7 @@ handler := duckbughttp.Middleware(
 
 By default, handled 5xx error messages, `details["path"]`, transaction names, and request URLs use `r.URL.Path`. If your routes contain high-cardinality parameters or secrets (such as `/ingest/{projectID}:{key}/errors`), pass `WithPathTemplate` so DuckBug records the route pattern instead of raw path values. With `chi`, register the middleware via `r.Use(...)` so `chi.RouteContext(r.Context()).RoutePattern()` is populated after `next.ServeHTTP` returns.
 
-You can also pass `WithPathRedactor` as a fallback for requests without a matched route pattern (for example, unmatched routes or logs emitted before routing completes):
+For routers that resolve the route pattern during `next.ServeHTTP` (such as `chi` with `r.Use(...)`), `RequestContext.URL` on `r.Context()` is captured before routing completes. As a result, `WithPathTemplate` alone protects middleware-emitted events (handled 5xx errors, recovered panics, and transactions), while `duck.LogContext(r.Context(), ...)`, `duck.QuackContext(r.Context(), ...)`, and `slog.*Context(r.Context(), ...)` calls inside matched handlers still read the pre-routing `RequestContext.URL`. Pass `WithPathRedactor` alongside `WithPathTemplate` to redact secrets both in handler-emitted events and on unmatched routes:
 
 ```go
 import (
@@ -246,7 +246,8 @@ import (
     "github.com/go-chi/chi/v5"
 )
 
-var ingestPathSecret = regexp.MustCompile(`^(/ingest/)[^/]+(/.*)$`)
+// Adjust the prefix if the ingest router is mounted under a base path (for example, /api/ingest/).
+var ingestPathSecret = regexp.MustCompile(`^(/ingest/)[^/]+(/.*)?$`)
 
 r := chi.NewRouter()
 r.Use(duckbughttp.Middleware(
