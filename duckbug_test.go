@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -54,7 +55,9 @@ func (t *captureTransport) Send(_ context.Context, dsn string, eventType duckbug
 	t.dsn = dsn
 	t.lastType = eventType
 	raw, _ := json.Marshal(data)
-	_ = json.Unmarshal(raw, &t.lastData)
+	var decoded map[string]any
+	_ = json.Unmarshal(raw, &decoded)
+	t.lastData = decoded
 
 	return duckbug.TransportResult{StatusCode: 201, Attempts: 1}
 }
@@ -132,6 +135,10 @@ func TestDuckBuildsLogPayloadMatchingSchema(t *testing.T) {
 	headers := asMap(t, event.Payload["headers"])
 	if headers["Authorization"] != "***" {
 		t.Fatalf("expected Authorization header to be masked, got %#v", headers["Authorization"])
+	}
+
+	if got := event.Payload["url"]; got != "https://example.com/checkout?token=***" {
+		t.Fatalf("expected sensitive query param in url to be masked, got %#v", got)
 	}
 
 	queryParams := asMap(t, event.Payload["queryParams"])
@@ -401,6 +408,177 @@ func TestDuckPing(t *testing.T) {
 	noProviders := duckbug.NewDuck(duckbug.Config{})
 	if err := noProviders.Ping(); err == nil {
 		t.Fatal("expected duck without providers to fail ping")
+	}
+}
+
+func TestDuckMasksSensitiveFieldsInBreadcrumbsAndURL(t *testing.T) {
+	t.Parallel()
+
+	transport := &captureTransport{}
+	duck := duckbug.New(
+		"https://duckbug.io/api/ingest/project:key",
+		duckbug.WithSensitiveFields("custom_key"),
+		duckbug.WithProviderOptions(
+			duckbug.WithTransport(transport),
+			duckbug.WithAsync(false),
+		),
+	)
+
+	duck.AddBreadcrumb(map[string]any{
+		"category": "auth",
+		"message":  "user login",
+		"token":    "bc-secret-token",
+		"data": map[string]any{
+			"password":   "bc-nested-password",
+			"custom_key": "bc-custom-secret",
+			"user":       "alice",
+			"steps": []map[string]any{
+				{"secret": "bc-slice-secret", "step": "verify"},
+			},
+		},
+	})
+
+	ctx := pond.WithRequestContext(context.Background(), pond.RequestContext{
+		IP:     "203.0.113.10",
+		URL:    "https://example.com/checkout?token=url-secret-token&custom_key=url-custom-secret&page=2",
+		Method: "GET",
+		QueryParams: map[string]any{
+			"token":      "url-secret-token",
+			"custom_key": "url-custom-secret",
+			"page":       "2",
+		},
+	})
+
+	secrets := []string{
+		"bc-secret-token",
+		"bc-nested-password",
+		"bc-custom-secret",
+		"bc-slice-secret",
+		"url-secret-token",
+		"url-custom-secret",
+	}
+
+	checkPayload := func(t *testing.T, label string, payload map[string]any, schemaFile string) {
+		t.Helper()
+
+		if got := payload["url"]; got != "https://example.com/checkout?token=***&custom_key=***&page=2" {
+			t.Fatalf("%s: expected masked url, got %#v", label, got)
+		}
+
+		breadcrumbs, ok := payload["breadcrumbs"].([]any)
+		if !ok || len(breadcrumbs) != 1 {
+			t.Fatalf("%s: expected 1 breadcrumb, got %#v", label, payload["breadcrumbs"])
+		}
+		bc := asMap(t, breadcrumbs[0])
+		if bc["token"] != "***" {
+			t.Fatalf("%s: expected breadcrumb token to be masked, got %#v", label, bc["token"])
+		}
+		if bc["category"] != "auth" || bc["message"] != "user login" {
+			t.Fatalf("%s: expected non-sensitive breadcrumb fields to be preserved, got %#v", label, bc)
+		}
+		data := asMap(t, bc["data"])
+		if data["password"] != "***" {
+			t.Fatalf("%s: expected nested breadcrumb password to be masked, got %#v", label, data["password"])
+		}
+		if data["custom_key"] != "***" {
+			t.Fatalf("%s: expected nested breadcrumb custom_key to be masked, got %#v", label, data["custom_key"])
+		}
+		if data["user"] != "alice" {
+			t.Fatalf("%s: expected non-sensitive nested field to be preserved, got %#v", label, data["user"])
+		}
+		steps, ok := data["steps"].([]any)
+		if !ok || len(steps) != 1 {
+			t.Fatalf("%s: expected nested breadcrumb steps slice, got %#v", label, data["steps"])
+		}
+		step := asMap(t, steps[0])
+		if step["secret"] != "***" || step["step"] != "verify" {
+			t.Fatalf("%s: unexpected sanitized nested step: %#v", label, step)
+		}
+
+		serialized, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("%s: marshal payload: %v", label, err)
+		}
+		raw := string(serialized)
+		for _, secret := range secrets {
+			if strings.Contains(raw, secret) {
+				t.Fatalf("%s: payload leaked secret %q: %s", label, secret, raw)
+			}
+		}
+
+		if schemaFile != "" {
+			validateAgainstSchema(t, filepath.Join("schemas", schemaFile), payload)
+		}
+	}
+
+	duck.LogContext(ctx, "warn", "checkout retry", nil)
+	transport.mu.Lock()
+	logType := transport.lastType
+	logPayload := transport.lastData
+	transport.mu.Unlock()
+	if logType != duckbug.EventTypeLog {
+		t.Fatalf("expected log event, got %s", logType)
+	}
+	checkPayload(t, "log", logPayload, "log-event.schema.json")
+
+	duck.QuackContext(ctx, errors.New("checkout failed"))
+	transport.mu.Lock()
+	errType := transport.lastType
+	errPayload := transport.lastData
+	transport.mu.Unlock()
+	if errType != duckbug.EventTypeError {
+		t.Fatalf("expected error event, got %s", errType)
+	}
+	checkPayload(t, "error", errPayload, "error-event.schema.json")
+
+	tx := duck.StartTransaction("GET /checkout", "http.server")
+	tx.Finish("ok")
+	duck.CaptureTransactionContext(ctx, tx)
+	transport.mu.Lock()
+	txType := transport.lastType
+	txPayload := transport.lastData
+	transport.mu.Unlock()
+	if txType != duckbug.EventTypeTransaction {
+		t.Fatalf("expected transaction event, got %s", txType)
+	}
+	if _, leaked := txPayload["level"]; leaked {
+		t.Fatalf("transaction: unexpected leaked log field level: %#v", txPayload["level"])
+	}
+	if _, leaked := txPayload["stacktrace"]; leaked {
+		t.Fatalf("transaction: unexpected leaked error field stacktrace: %#v", txPayload["stacktrace"])
+	}
+	if _, leaked := txPayload["time"]; leaked {
+		t.Fatalf("transaction: unexpected leaked field time: %#v", txPayload["time"])
+	}
+	if got := txPayload["transaction"]; got != "GET /checkout" {
+		t.Fatalf("transaction: unexpected transaction name: %#v", got)
+	}
+	checkPayload(t, "transaction", txPayload, "")
+}
+
+func TestCaptureTransportReplacesLastData(t *testing.T) {
+	t.Parallel()
+
+	transport := &captureTransport{}
+	transport.Send(context.Background(), "https://duckbug.io/api/ingest/project:key", duckbug.EventTypeLog, map[string]any{
+		"level":   "WARN",
+		"message": "first",
+	})
+	first := transport.lastData
+
+	transport.Send(context.Background(), "https://duckbug.io/api/ingest/project:key", duckbug.EventTypeError, map[string]any{
+		"message": "second",
+	})
+	second := transport.lastData
+
+	if _, leaked := second["level"]; leaked {
+		t.Fatalf("expected subsequent send not to retain previous keys, got %#v", second)
+	}
+	if first["message"] != "first" || first["level"] != "WARN" {
+		t.Fatalf("expected previously captured payload to remain intact, got %#v", first)
+	}
+	if second["message"] != "second" {
+		t.Fatalf("expected second payload message, got %#v", second["message"])
 	}
 }
 
