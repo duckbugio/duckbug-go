@@ -59,6 +59,8 @@ type Config struct {
 
 type Option func(*Config)
 
+const maxBatchSize = 1000
+
 type Provider struct {
 	dsn                     string
 	transport               Transport
@@ -73,7 +75,7 @@ type Provider struct {
 	mu      sync.Mutex
 	buffers map[core.EventType][]map[string]any
 	queue   chan queuedEvent
-	pending sync.WaitGroup
+	flushCh chan flushRequest
 	dropped atomic.Uint64
 }
 
@@ -81,6 +83,11 @@ type queuedEvent struct {
 	ctx       context.Context
 	eventType core.EventType
 	payload   map[string]any
+}
+
+type flushRequest struct {
+	ctx  context.Context
+	done chan struct{}
 }
 
 func New(dsn string, options ...Option) *Provider {
@@ -109,6 +116,8 @@ func NewWithConfig(config Config) *Provider {
 	batchSize := config.BatchSize
 	if batchSize < 1 {
 		batchSize = 1
+	} else if batchSize > maxBatchSize {
+		batchSize = maxBatchSize
 	}
 	queueSize := config.QueueSize
 	if queueSize < 1 {
@@ -147,6 +156,7 @@ func NewWithConfig(config Config) *Provider {
 	}
 	if provider.async {
 		provider.queue = make(chan queuedEvent, provider.queueSize)
+		provider.flushCh = make(chan flushRequest)
 		go provider.run()
 	}
 	return provider
@@ -249,13 +259,27 @@ func (p *Provider) Flush(ctx context.Context) {
 	if p == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if p.async {
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		if !p.wait(ctx) {
+		if ctx.Err() != nil {
 			return
 		}
+		req := flushRequest{
+			ctx:  ctx,
+			done: make(chan struct{}),
+		}
+		select {
+		case p.flushCh <- req:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-req.done:
+		case <-ctx.Done():
+		}
+		return
 	}
 	p.flushType(ctx, core.EventTypeError)
 	p.flushType(ctx, core.EventTypeLog)
@@ -269,11 +293,22 @@ func (p *Provider) run() {
 		select {
 		case item := <-p.queue:
 			p.capturePrepared(item.ctx, item.eventType, item.payload)
-			p.pending.Done()
 		case <-ticker.C:
 			p.flushType(context.Background(), core.EventTypeError)
 			p.flushType(context.Background(), core.EventTypeLog)
+		case req := <-p.flushCh:
+			p.drainQueue()
+			p.flushType(req.ctx, core.EventTypeError)
+			p.flushType(req.ctx, core.EventTypeLog)
+			close(req.done)
 		}
+	}
+}
+
+func (p *Provider) drainQueue() {
+	for n := len(p.queue); n > 0; n-- {
+		item := <-p.queue
+		p.capturePrepared(item.ctx, item.eventType, item.payload)
 	}
 }
 
@@ -287,27 +322,10 @@ func (p *Provider) enqueue(ctx context.Context, eventType core.EventType, payloa
 		payload:   payload,
 	}
 
-	p.pending.Add(1)
 	select {
 	case p.queue <- item:
 	default:
-		p.pending.Done()
 		p.handleDroppedEvent(eventType, payload)
-	}
-}
-
-func (p *Provider) wait(ctx context.Context) bool {
-	done := make(chan struct{})
-	go func() {
-		p.pending.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		return true
-	case <-ctx.Done():
-		return false
 	}
 }
 
@@ -380,6 +398,10 @@ func ensureEventID(payload map[string]any) {
 }
 
 func (p *Provider) flushType(ctx context.Context, eventType core.EventType) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+
 	p.mu.Lock()
 	items := append([]map[string]any(nil), p.buffers[eventType]...)
 	p.buffers[eventType] = nil
@@ -389,14 +411,30 @@ func (p *Provider) flushType(ctx context.Context, eventType core.EventType) {
 		return
 	}
 
-	var result core.TransportResult
-	if len(items) == 1 {
-		result = p.transport.Send(ctx, p.dsn, eventType, items[0])
-	} else {
-		result = p.transport.SendBatch(ctx, p.dsn, eventType, items)
-	}
+	for start := 0; start < len(items); start += maxBatchSize {
+		if ctx != nil && ctx.Err() != nil {
+			p.mu.Lock()
+			remaining := append([]map[string]any(nil), items[start:]...)
+			p.buffers[eventType] = append(remaining, p.buffers[eventType]...)
+			p.mu.Unlock()
+			return
+		}
 
-	p.handleTransportResult(eventType, items, result)
+		end := start + maxBatchSize
+		if end > len(items) {
+			end = len(items)
+		}
+		chunk := items[start:end]
+
+		var result core.TransportResult
+		if len(chunk) == 1 {
+			result = p.transport.Send(ctx, p.dsn, eventType, chunk[0])
+		} else {
+			result = p.transport.SendBatch(ctx, p.dsn, eventType, chunk)
+		}
+
+		p.handleTransportResult(eventType, chunk, result)
+	}
 }
 
 func (p *Provider) handleTransportResult(eventType core.EventType, items []map[string]any, result core.TransportResult) {

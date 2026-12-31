@@ -12,6 +12,8 @@ import (
 	"github.com/duckbugio/duckbug-go/pond"
 )
 
+const emptyLogMessage = "(empty log message)"
+
 type Duck struct {
 	providersMu      sync.RWMutex
 	providers        []Provider
@@ -163,6 +165,10 @@ func (d *Duck) LogContextAt(ctx context.Context, at time.Time, level any, messag
 	eventTime := at
 	if eventTime.IsZero() {
 		eventTime = d.now()
+	}
+
+	if normalizeString(message) == "" {
+		message = emptyLogMessage
 	}
 
 	payload := d.buildCommonPayload(ctx, eventTime)
@@ -396,8 +402,13 @@ func (d *Duck) captureErrorAt(
 		stacktraceAsString = stackOverride
 	}
 
+	message := err.Error()
+	if normalizeString(message) == "" {
+		message = fmt.Sprintf("%T", err)
+	}
+
 	payload := d.buildCommonPayload(ctx, eventTime)
-	payload["message"] = err.Error()
+	payload["message"] = message
 	payload["exception"] = d.pond.SanitizeValue(buildExceptionValue(err))
 	payload["stacktrace"] = stacktrace
 	payload["stacktraceAsString"] = stacktraceAsString
