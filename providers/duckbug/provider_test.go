@@ -663,3 +663,211 @@ func TestProviderConcurrentCaptureAndFlush(t *testing.T) {
 		t.Fatalf("expected 100 delivered events, got %d", totalDelivered)
 	}
 }
+
+type contextAwareTransport struct {
+	mu                     sync.Mutex
+	errorStarted           chan struct{}
+	errorOnce              sync.Once
+	blockErrorUntilCtxDone bool
+	delivered              map[core.EventType][]map[string]any
+	canceledCalls          map[core.EventType]int
+}
+
+func newContextAwareTransport(blockErrorUntilCtxDone bool) *contextAwareTransport {
+	return &contextAwareTransport{
+		errorStarted:           make(chan struct{}),
+		blockErrorUntilCtxDone: blockErrorUntilCtxDone,
+		delivered:              map[core.EventType][]map[string]any{},
+		canceledCalls:          map[core.EventType]int{},
+	}
+}
+
+func (t *contextAwareTransport) Send(ctx context.Context, _ string, eventType core.EventType, data map[string]any) core.TransportResult {
+	return t.handle(ctx, eventType, []map[string]any{data})
+}
+
+func (t *contextAwareTransport) SendBatch(ctx context.Context, _ string, eventType core.EventType, items []map[string]any) core.TransportResult {
+	return t.handle(ctx, eventType, items)
+}
+
+func (t *contextAwareTransport) handle(ctx context.Context, eventType core.EventType, items []map[string]any) core.TransportResult {
+	if eventType == core.EventTypeError && t.blockErrorUntilCtxDone {
+		blocked := false
+		t.errorOnce.Do(func() {
+			close(t.errorStarted)
+			blocked = true
+		})
+		if blocked {
+			<-ctx.Done()
+		}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		t.canceledCalls[eventType]++
+		return core.TransportResult{
+			ErrorMessage: ctx.Err().Error(),
+			Attempts:     1,
+		}
+	}
+	for _, item := range items {
+		t.delivered[eventType] = append(t.delivered[eventType], cloneMap(item))
+	}
+	return core.TransportResult{StatusCode: 201, Attempts: 1}
+}
+
+func TestProviderFlushPreservesBufferedLogsWhenContextExpiresDuringErrorFlush(t *testing.T) {
+	t.Parallel()
+
+	for _, async := range []bool{true, false} {
+		name := "sync"
+		if async {
+			name = "async"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			transport := newContextAwareTransport(true)
+			var failuresMu sync.Mutex
+			failureCounts := map[core.EventType]int{}
+
+			provider := New(
+				"https://duckbug.local/api/ingest/project:key",
+				WithTransport(transport),
+				WithAsync(async),
+				WithBatchSize(10),
+				WithFlushInterval(time.Hour),
+				WithTransportFailureHandler(func(info core.FailureInfo) {
+					failuresMu.Lock()
+					failureCounts[info.Type]++
+					failuresMu.Unlock()
+				}),
+			)
+
+			provider.CaptureEvent(context.Background(), core.NewEvent(core.EventTypeError, map[string]any{
+				"time":       1,
+				"message":    "boom",
+				"stacktrace": []any{},
+				"file":       "main.go",
+				"line":       1,
+			}))
+			provider.CaptureEvent(context.Background(), core.NewEvent(core.EventTypeLog, map[string]any{
+				"time":    2,
+				"level":   "INFO",
+				"message": "log-1",
+			}))
+			provider.CaptureEvent(context.Background(), core.NewEvent(core.EventTypeLog, map[string]any{
+				"time":    3,
+				"level":   "INFO",
+				"message": "log-2",
+			}))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			flushReturned := make(chan struct{})
+			go func() {
+				provider.Flush(ctx)
+				close(flushReturned)
+			}()
+
+			select {
+			case <-transport.errorStarted:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatal("timed out waiting for error flush to start")
+			}
+
+			cancel()
+
+			select {
+			case <-flushReturned:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for canceled Flush to return")
+			}
+
+			provider.Flush(context.Background())
+
+			transport.mu.Lock()
+			canceledLogCalls := transport.canceledCalls[core.EventTypeLog]
+			canceledErrorCalls := transport.canceledCalls[core.EventTypeError]
+			deliveredLogs := append([]map[string]any(nil), transport.delivered[core.EventTypeLog]...)
+			transport.mu.Unlock()
+
+			if canceledErrorCalls != 1 {
+				t.Fatalf("expected 1 canceled error flush attempt, got %d", canceledErrorCalls)
+			}
+			if canceledLogCalls != 0 {
+				t.Fatalf("expected no log flush attempt with canceled context, got %d", canceledLogCalls)
+			}
+			if len(deliveredLogs) != 2 {
+				t.Fatalf("expected 2 buffered logs to be delivered on subsequent Flush, got %d", len(deliveredLogs))
+			}
+			if deliveredLogs[0]["message"] != "log-1" || deliveredLogs[1]["message"] != "log-2" {
+				t.Fatalf("unexpected delivered log messages: %#v, %#v", deliveredLogs[0]["message"], deliveredLogs[1]["message"])
+			}
+
+			failuresMu.Lock()
+			logFailures := failureCounts[core.EventTypeLog]
+			errorFailures := failureCounts[core.EventTypeError]
+			failuresMu.Unlock()
+
+			if errorFailures != 1 {
+				t.Fatalf("expected 1 error transport failure, got %d", errorFailures)
+			}
+			if logFailures != 0 {
+				t.Fatalf("expected no log transport failures, got %d", logFailures)
+			}
+		})
+	}
+}
+
+func TestProviderSyncFlushWithCanceledContextPreservesBuffers(t *testing.T) {
+	t.Parallel()
+
+	transport := newContextAwareTransport(false)
+	provider := New(
+		"https://duckbug.local/api/ingest/project:key",
+		WithTransport(transport),
+		WithAsync(false),
+		WithBatchSize(10),
+	)
+
+	provider.CaptureEvent(context.Background(), core.NewEvent(core.EventTypeError, map[string]any{
+		"time":       1,
+		"message":    "boom",
+		"stacktrace": []any{},
+		"file":       "main.go",
+		"line":       1,
+	}))
+	provider.CaptureEvent(context.Background(), core.NewEvent(core.EventTypeLog, map[string]any{
+		"time":    2,
+		"level":   "INFO",
+		"message": "buffered-log",
+	}))
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	provider.Flush(canceledCtx)
+
+	transport.mu.Lock()
+	if len(transport.canceledCalls) != 0 {
+		t.Fatalf("expected no transport calls for canceled Flush, got %#v", transport.canceledCalls)
+	}
+	if len(transport.delivered[core.EventTypeError]) != 0 || len(transport.delivered[core.EventTypeLog]) != 0 {
+		t.Fatalf("expected no deliveries during canceled Flush, got %#v", transport.delivered)
+	}
+	transport.mu.Unlock()
+
+	provider.Flush(context.Background())
+
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	if len(transport.delivered[core.EventTypeError]) != 1 {
+		t.Fatalf("expected 1 buffered error to be delivered on subsequent Flush, got %d", len(transport.delivered[core.EventTypeError]))
+	}
+	if len(transport.delivered[core.EventTypeLog]) != 1 {
+		t.Fatalf("expected 1 buffered log to be delivered on subsequent Flush, got %d", len(transport.delivered[core.EventTypeLog]))
+	}
+}

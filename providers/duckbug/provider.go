@@ -298,10 +298,8 @@ func (p *Provider) run() {
 			p.flushType(context.Background(), core.EventTypeLog)
 		case req := <-p.flushCh:
 			p.drainQueue()
-			if req.ctx.Err() == nil {
-				p.flushType(req.ctx, core.EventTypeError)
-				p.flushType(req.ctx, core.EventTypeLog)
-			}
+			p.flushType(req.ctx, core.EventTypeError)
+			p.flushType(req.ctx, core.EventTypeLog)
 			close(req.done)
 		}
 	}
@@ -400,6 +398,10 @@ func ensureEventID(payload map[string]any) {
 }
 
 func (p *Provider) flushType(ctx context.Context, eventType core.EventType) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+
 	p.mu.Lock()
 	items := append([]map[string]any(nil), p.buffers[eventType]...)
 	p.buffers[eventType] = nil
@@ -410,6 +412,14 @@ func (p *Provider) flushType(ctx context.Context, eventType core.EventType) {
 	}
 
 	for start := 0; start < len(items); start += maxBatchSize {
+		if ctx != nil && ctx.Err() != nil {
+			p.mu.Lock()
+			remaining := append([]map[string]any(nil), items[start:]...)
+			p.buffers[eventType] = append(remaining, p.buffers[eventType]...)
+			p.mu.Unlock()
+			return
+		}
+
 		end := start + maxBatchSize
 		if end > len(items) {
 			end = len(items)
