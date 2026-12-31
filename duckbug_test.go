@@ -55,7 +55,9 @@ func (t *captureTransport) Send(_ context.Context, dsn string, eventType duckbug
 	t.dsn = dsn
 	t.lastType = eventType
 	raw, _ := json.Marshal(data)
-	_ = json.Unmarshal(raw, &t.lastData)
+	var decoded map[string]any
+	_ = json.Unmarshal(raw, &decoded)
+	t.lastData = decoded
 
 	return duckbug.TransportResult{StatusCode: 201, Attempts: 1}
 }
@@ -511,23 +513,73 @@ func TestDuckMasksSensitiveFieldsInBreadcrumbsAndURL(t *testing.T) {
 
 	duck.LogContext(ctx, "warn", "checkout retry", nil)
 	transport.mu.Lock()
+	logType := transport.lastType
 	logPayload := transport.lastData
 	transport.mu.Unlock()
+	if logType != duckbug.EventTypeLog {
+		t.Fatalf("expected log event, got %s", logType)
+	}
 	checkPayload(t, "log", logPayload, "log-event.schema.json")
 
 	duck.QuackContext(ctx, errors.New("checkout failed"))
 	transport.mu.Lock()
+	errType := transport.lastType
 	errPayload := transport.lastData
 	transport.mu.Unlock()
+	if errType != duckbug.EventTypeError {
+		t.Fatalf("expected error event, got %s", errType)
+	}
 	checkPayload(t, "error", errPayload, "error-event.schema.json")
 
 	tx := duck.StartTransaction("GET /checkout", "http.server")
 	tx.Finish("ok")
 	duck.CaptureTransactionContext(ctx, tx)
 	transport.mu.Lock()
+	txType := transport.lastType
 	txPayload := transport.lastData
 	transport.mu.Unlock()
+	if txType != duckbug.EventTypeTransaction {
+		t.Fatalf("expected transaction event, got %s", txType)
+	}
+	if _, leaked := txPayload["level"]; leaked {
+		t.Fatalf("transaction: unexpected leaked log field level: %#v", txPayload["level"])
+	}
+	if _, leaked := txPayload["stacktrace"]; leaked {
+		t.Fatalf("transaction: unexpected leaked error field stacktrace: %#v", txPayload["stacktrace"])
+	}
+	if _, leaked := txPayload["time"]; leaked {
+		t.Fatalf("transaction: unexpected leaked field time: %#v", txPayload["time"])
+	}
+	if got := txPayload["transaction"]; got != "GET /checkout" {
+		t.Fatalf("transaction: unexpected transaction name: %#v", got)
+	}
 	checkPayload(t, "transaction", txPayload, "")
+}
+
+func TestCaptureTransportReplacesLastData(t *testing.T) {
+	t.Parallel()
+
+	transport := &captureTransport{}
+	transport.Send(context.Background(), "https://duckbug.io/api/ingest/project:key", duckbug.EventTypeLog, map[string]any{
+		"level":   "WARN",
+		"message": "first",
+	})
+	first := transport.lastData
+
+	transport.Send(context.Background(), "https://duckbug.io/api/ingest/project:key", duckbug.EventTypeError, map[string]any{
+		"message": "second",
+	})
+	second := transport.lastData
+
+	if _, leaked := second["level"]; leaked {
+		t.Fatalf("expected subsequent send not to retain previous keys, got %#v", second)
+	}
+	if first["message"] != "first" || first["level"] != "WARN" {
+		t.Fatalf("expected previously captured payload to remain intact, got %#v", first)
+	}
+	if second["message"] != "second" {
+		t.Fatalf("expected second payload message, got %#v", second["message"])
+	}
 }
 
 func validateAgainstSchema(t *testing.T, schemaPath string, payload map[string]any) {
