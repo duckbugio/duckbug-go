@@ -66,6 +66,9 @@ func TestMiddlewareAttachesRequestContext(t *testing.T) {
 	if payload["method"] != "POST" {
 		t.Fatalf("expected POST method, got %#v", payload["method"])
 	}
+	if payload["url"] != "https://example.com/checkout?token=***" {
+		t.Fatalf("expected token in url to be masked, got %#v", payload["url"])
+	}
 	headers := asMap(t, payload["headers"])
 	if headers["Authorization"] != "***" {
 		t.Fatalf("expected Authorization to be masked, got %#v", headers["Authorization"])
@@ -996,6 +999,188 @@ func TestMiddlewarePanicUsesPathTemplate(t *testing.T) {
 			t.Fatalf("event %d (%s) leaked raw ingest secret: %s", i, event.Type, string(serialized))
 		}
 	}
+}
+
+func TestMiddlewareMasksSensitiveQueryParamsInURL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("masks sensitive query params across log, 5xx error, transaction, and panic", func(t *testing.T) {
+		t.Parallel()
+
+		provider := &captureProvider{}
+		duck := duckbug.NewDuck(duckbug.Config{
+			Providers: []duckbug.Provider{provider},
+			Pond: pond.New(pond.Config{
+				SensitiveFields: []string{"custom_key"},
+				EnvProvider:     func() map[string]string { return nil },
+			}),
+		})
+
+		handler := Middleware(
+			duck,
+			WithCaptureHandled5xx(true),
+			WithCaptureTransactions(true),
+			WithTransactionSampleRate(1),
+		)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			duck.LogContext(r.Context(), "warn", "checkout slow", nil)
+			if r.URL.Path == "/panic" {
+				panic("boom")
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+
+		query := "?token=url-secret&password=pw-secret&custom_key=custom-secret&page=2"
+
+		req5xx := httptest.NewRequest(http.MethodGet, "https://example.com/checkout"+query, nil)
+		rec5xx := httptest.NewRecorder()
+		handler.ServeHTTP(rec5xx, req5xx)
+
+		reqPanic := httptest.NewRequest(http.MethodGet, "https://example.com/panic"+query, nil)
+		recPanic := httptest.NewRecorder()
+		handler.ServeHTTP(recPanic, reqPanic)
+
+		provider.mu.Lock()
+		events := append([]duckbug.Event(nil), provider.events...)
+		provider.mu.Unlock()
+
+		// 3 events from 5xx request (log, 5xx error, transaction) +
+		// 3 events from panic request (log, panic error, transaction).
+		if len(events) != 6 {
+			t.Fatalf("expected 6 captured events, got %d", len(events))
+		}
+
+		expectedCheckoutURL := "https://example.com/checkout?token=***&password=***&custom_key=***&page=2"
+		expectedPanicURL := "https://example.com/panic?token=***&password=***&custom_key=***&page=2"
+		for i, event := range events {
+			wantURL := expectedCheckoutURL
+			if i >= 3 {
+				wantURL = expectedPanicURL
+			}
+			if got := event.Payload["url"]; got != wantURL {
+				t.Fatalf("event %d (%s): expected url %q, got %#v", i, event.Type, wantURL, got)
+			}
+			serialized, err := json.Marshal(event.Payload)
+			if err != nil {
+				t.Fatalf("marshal event %d: %v", i, err)
+			}
+			raw := string(serialized)
+			for _, secret := range []string{"url-secret", "pw-secret", "custom-secret"} {
+				if strings.Contains(raw, secret) {
+					t.Fatalf("event %d (%s) leaked secret %q: %s", i, event.Type, secret, raw)
+				}
+			}
+		}
+	})
+
+	t.Run("masks sensitive query params alongside PathTemplate and PathRedactor", func(t *testing.T) {
+		t.Parallel()
+
+		type fakeRouteContext struct {
+			pattern string
+		}
+		type routeContextKey struct{}
+
+		ingestSecretPattern := regexp.MustCompile(`^(/ingest/)[^/]+(/.*)?$`)
+		redact := func(path string) string {
+			return ingestSecretPattern.ReplaceAllString(path, "${1}[redacted]${2}")
+		}
+
+		const (
+			rawPath  = "/ingest/550e8400-e29b-41d4-a716-446655440000:path-secret/logs"
+			template = "/ingest/{projectID}:{key}/logs"
+		)
+
+		provider := &captureProvider{}
+		duck := duckbug.NewDuck(duckbug.Config{
+			Providers: []duckbug.Provider{provider},
+			Pond: pond.New(pond.Config{
+				EnvProvider: func() map[string]string { return nil },
+			}),
+		})
+
+		handler := Middleware(
+			duck,
+			WithCaptureHandled5xx(true),
+			WithCaptureTransactions(true),
+			WithTransactionSampleRate(1),
+			WithPathTemplate(func(r *http.Request) string {
+				if rctx, ok := r.Context().Value(routeContextKey{}).(*fakeRouteContext); ok && rctx != nil {
+					return rctx.pattern
+				}
+				return ""
+			}),
+			WithPathRedactor(redact),
+		)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if rctx, ok := r.Context().Value(routeContextKey{}).(*fakeRouteContext); ok && rctx != nil {
+				rctx.pattern = template
+			}
+			duck.LogContext(r.Context(), "info", "processing ingest", nil)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "https://example.com"+rawPath+"?token=query-secret&batch=1", nil)
+		req = req.WithContext(context.WithValue(req.Context(), routeContextKey{}, &fakeRouteContext{}))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		provider.mu.Lock()
+		events := append([]duckbug.Event(nil), provider.events...)
+		provider.mu.Unlock()
+
+		if len(events) != 3 {
+			t.Fatalf("expected 3 captured events, got %d", len(events))
+		}
+		if got := events[0].Payload["url"]; got != "https://example.com/ingest/[redacted]/logs?token=***&batch=1" {
+			t.Fatalf("unexpected handler log url: %#v", got)
+		}
+		if got := events[1].Payload["url"]; got != "https://example.com"+template+"?token=***&batch=1" {
+			t.Fatalf("unexpected 5xx error url: %#v", got)
+		}
+		if got := events[2].Payload["url"]; got != "https://example.com"+template+"?token=***&batch=1" {
+			t.Fatalf("unexpected transaction url: %#v", got)
+		}
+		for i, event := range events {
+			serialized, err := json.Marshal(event.Payload)
+			if err != nil {
+				t.Fatalf("marshal event %d: %v", i, err)
+			}
+			raw := string(serialized)
+			for _, secret := range []string{"path-secret", "query-secret"} {
+				if strings.Contains(raw, secret) {
+					t.Fatalf("event %d (%s) leaked secret %q: %s", i, event.Type, secret, raw)
+				}
+			}
+		}
+	})
+
+	t.Run("masks sensitive query params when Host is empty", func(t *testing.T) {
+		t.Parallel()
+
+		provider := &captureProvider{}
+		duck := duckbug.NewDuck(duckbug.Config{
+			Providers: []duckbug.Provider{provider},
+			Pond: pond.New(pond.Config{
+				EnvProvider: func() map[string]string { return nil },
+			}),
+		})
+
+		handler := Middleware(duck)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			duck.LogContext(r.Context(), "info", "relative request", nil)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/checkout?token=rel-secret&page=1", nil)
+		req.Host = ""
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if len(provider.events) != 1 {
+			t.Fatalf("expected 1 captured event, got %d", len(provider.events))
+		}
+		if got := provider.events[0].Payload["url"]; got != "/checkout?token=***&page=1" {
+			t.Fatalf("expected masked relative url, got %#v", got)
+		}
+	})
 }
 
 func asMap(t *testing.T, value any) map[string]any {
