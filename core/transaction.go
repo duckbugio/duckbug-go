@@ -150,6 +150,16 @@ func (t *Transaction) Spans() []*Span {
 	return spans
 }
 
+func (t *Transaction) SetName(value string) *Transaction {
+	if t == nil {
+		return nil
+	}
+	if normalized := normalizeString(value); normalized != "" {
+		t.name = normalized
+	}
+	return t
+}
+
 func (t *Transaction) SetParentSpanID(value string) *Transaction {
 	if t == nil {
 		return nil
