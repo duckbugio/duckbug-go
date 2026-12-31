@@ -209,6 +209,111 @@ func TestDuckBuildsErrorPayloadMatchingSchema(t *testing.T) {
 	validateAgainstSchema(t, filepath.Join("schemas", "error-event.schema.json"), event.Payload)
 }
 
+type emptyMessageError struct{}
+
+func (emptyMessageError) Error() string { return "" }
+
+type blankMessageError struct{}
+
+func (*blankMessageError) Error() string { return "   \t\n " }
+
+func TestDuckReplacesEmptyErrorMessageWithErrorType(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "errors.New empty",
+			err:  errors.New(""),
+			want: "*errors.errorString",
+		},
+		{
+			name: "custom empty error",
+			err:  emptyMessageError{},
+			want: "duckbug_test.emptyMessageError",
+		},
+		{
+			name: "custom whitespace error",
+			err:  &blankMessageError{},
+			want: "*duckbug_test.blankMessageError",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			provider := &captureProvider{}
+			duck := duckbug.NewDuck(duckbug.Config{
+				Providers: []duckbug.Provider{provider},
+				Pond: pond.New(pond.Config{
+					EnvProvider: func() map[string]string { return nil },
+				}),
+				Now: func() time.Time {
+					return time.UnixMilli(1704067200000)
+				},
+				EventIDGenerator: func() string {
+					return "550e8400-e29b-41d4-a716-446655440000"
+				},
+			})
+
+			duck.Quack(tc.err)
+
+			event := provider.LastEvent(t)
+			if got := event.Payload["message"]; got != tc.want {
+				t.Fatalf("expected message %q, got %#v", tc.want, got)
+			}
+
+			validateAgainstSchema(t, filepath.Join("schemas", "error-event.schema.json"), event.Payload)
+		})
+	}
+}
+
+func TestDuckReplacesEmptyLogMessage(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		message string
+	}{
+		{name: "empty", message: ""},
+		{name: "whitespace only", message: "  \t\n "},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			provider := &captureProvider{}
+			duck := duckbug.NewDuck(duckbug.Config{
+				Providers: []duckbug.Provider{provider},
+				Pond: pond.New(pond.Config{
+					EnvProvider: func() map[string]string { return nil },
+				}),
+				Now: func() time.Time {
+					return time.UnixMilli(1704067200000)
+				},
+				EventIDGenerator: func() string {
+					return "550e8400-e29b-41d4-a716-446655440000"
+				},
+			})
+
+			duck.Log("warn", tc.message, map[string]any{"source": "test"})
+
+			event := provider.LastEvent(t)
+			got, ok := event.Payload["message"].(string)
+			if !ok || got != "(empty log message)" {
+				t.Fatalf("expected fallback log message, got %#v", event.Payload["message"])
+			}
+
+			validateAgainstSchema(t, filepath.Join("schemas", "log-event.schema.json"), event.Payload)
+		})
+	}
+}
+
 func TestDuckBuildsTransactionPayload(t *testing.T) {
 	t.Parallel()
 
