@@ -178,6 +178,28 @@ logger := slog.New(
 )
 ```
 
+## Slow SQL queries
+
+```go
+import (
+    "database/sql"
+    "time"
+
+    duckbugsql "github.com/duckbugio/duckbug-go/integrations/sql"
+    "github.com/lib/pq"
+)
+
+connector, err := pq.NewConnector(dsn) // any driver.Connector
+if err != nil {
+    return err
+}
+db := sql.OpenDB(duckbugsql.NewConnector(duck, connector, duckbugsql.WithThreshold(500*time.Millisecond)))
+```
+
+A query slower than the threshold (one second by default) is sent as a `WARN` log with its text and
+duration. Argument values are never sent, so keep them in placeholders, not in the text of the query.
+The time covers the wait for the database, not reading the rows.
+
 ## zap integration
 
 ```go

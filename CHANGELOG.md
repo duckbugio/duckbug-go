@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `integrations/sql`: logs the slow queries of a `database/sql` pool, without the values of their arguments.
 - `schemas`: the current payload contract and the shared retry policy, checked by a test.
 
 ### Fixed
