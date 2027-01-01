@@ -1,6 +1,6 @@
 # duckbug-go
 
-Go SDK for DuckBug `errors`, `logs`, and `transactions`.
+Go SDK for [DuckBug](https://duckbug.io/en/): sends `errors`, `logs`, and `transactions` to its [error tracking](https://duckbug.io/en/error-tracking/).
 
 This module follows the DuckBug SDK architecture from `duckbug-sdk-spec`, while using the real ingest contract from `duckbug/backend`:
 
