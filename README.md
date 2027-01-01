@@ -281,7 +281,7 @@ The first-party DuckBug provider supports:
 
 ## Transactions
 
-Transactions mirror the current DuckBug backend and PHP SDK shape:
+A transaction payload has:
 
 - required payload fields: `traceId`, `spanId`, `transaction`, `op`, `startTime`, `endTime`, `duration`
 - optional fields: `eventId`, `parentSpanId`, `status`, `context`, `measurements`, `spans`, `release`, `environment`, `dist`, `platform`, `serverName`, `service`, `requestId`, `user`, `sdk`, `runtime`, `extra`
@@ -314,7 +314,7 @@ Implemented in this iteration:
 - `slog`, `zap`, and `zerolog` bridges
 - `net/http` middleware compatible with `chi`
 - schema copies and tests against the current payload contract for `errors` and `logs`
-- transaction payload tests aligned with `duckbug/backend` and `duckbug-php`
+- transaction payload tests
 
 ## Release process
 
