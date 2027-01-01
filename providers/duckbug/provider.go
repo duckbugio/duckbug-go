@@ -2,6 +2,7 @@ package duckbugprovider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -60,6 +61,10 @@ type Config struct {
 type Option func(*Config)
 
 const maxBatchSize = 1000
+
+// maxBatchBytes is the request body limit of the ingest API. A larger batch is
+// answered with 413 and every event in it is lost.
+const maxBatchBytes = 16 << 20
 
 type Provider struct {
 	dsn                     string
@@ -411,7 +416,7 @@ func (p *Provider) flushType(ctx context.Context, eventType core.EventType) {
 		return
 	}
 
-	for start := 0; start < len(items); start += maxBatchSize {
+	for start, end := 0, 0; start < len(items); start = end {
 		if ctx != nil && ctx.Err() != nil {
 			p.mu.Lock()
 			remaining := append([]map[string]any(nil), items[start:]...)
@@ -420,10 +425,7 @@ func (p *Provider) flushType(ctx context.Context, eventType core.EventType) {
 			return
 		}
 
-		end := start + maxBatchSize
-		if end > len(items) {
-			end = len(items)
-		}
+		end = batchEnd(items, start, maxBatchBytes)
 		chunk := items[start:end]
 
 		var result core.TransportResult
@@ -435,6 +437,23 @@ func (p *Provider) flushType(ctx context.Context, eventType core.EventType) {
 
 		p.handleTransportResult(eventType, chunk, result)
 	}
+}
+
+// batchEnd returns where the batch that starts at start has to stop to fit both
+// ingest limits. One event always fits, so a single oversized event travels alone.
+func batchEnd(items []map[string]any, start int, maxBytes int) int {
+	size := len("[]")
+	end := start
+	for end < len(items) && end-start < maxBatchSize {
+		if encoded, err := json.Marshal(items[end]); err == nil {
+			size += len(encoded) + len(",")
+		}
+		if size > maxBytes && end > start {
+			break
+		}
+		end++
+	}
+	return end
 }
 
 func (p *Provider) handleTransportResult(eventType core.EventType, items []map[string]any, result core.TransportResult) {
