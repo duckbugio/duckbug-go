@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `schemas`: the current payload contract and the shared retry policy, checked by a test.
+
+### Fixed
+
+- `Retry-After` is respected up to 5 seconds. A longer value stops the retries at once.
+- User names and passwords are removed from captured URLs.
+- Batches are also split before they exceed the 16 MiB request limit.
+
 ## [0.6.0] - 2027-01-01
 
 ### Added

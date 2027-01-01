@@ -7,12 +7,17 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/duckbugio/duckbug-go/core"
 	"github.com/duckbugio/duckbug-go/internal/sdkrequest"
 )
+
+// maxRetryAfter is the longest Retry-After this transport waits out. It is short
+// because the transport can run inline in the caller's request path.
+const maxRetryAfter = 5 * time.Second
 
 type HTTPTransportConfig struct {
 	Client            *http.Client
@@ -94,11 +99,15 @@ func (t *HTTPTransport) request(ctx context.Context, url string, payload any) co
 	maxAttempts := t.maxRetries + 1
 	result := core.TransportResult{}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		result = t.execute(ctx, url, body, attempt)
+		var retryAfter time.Duration
+		result, retryAfter = t.execute(ctx, url, body, attempt)
 		if !shouldRetry(result) || attempt >= maxAttempts {
 			return result
 		}
-		if !sleepWithContext(ctx, backoffDelay(t.retryDelay, attempt)) {
+		if retryAfter > maxRetryAfter {
+			return result
+		}
+		if !sleepWithContext(ctx, maxDuration(backoffDelay(t.retryDelay, attempt), retryAfter)) {
 			if result.ErrorMessage == "" {
 				result.ErrorMessage = ctx.Err().Error()
 			}
@@ -109,13 +118,13 @@ func (t *HTTPTransport) request(ctx context.Context, url string, payload any) co
 	return result
 }
 
-func (t *HTTPTransport) execute(ctx context.Context, url string, body []byte, attempts int) core.TransportResult {
+func (t *HTTPTransport) execute(ctx context.Context, url string, body []byte, attempts int) (core.TransportResult, time.Duration) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return core.TransportResult{
 			ErrorMessage: err.Error(),
 			Attempts:     attempts,
-		}
+		}, 0
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(sdkrequest.HeaderName, sdkrequest.HeaderValue)
@@ -125,7 +134,7 @@ func (t *HTTPTransport) execute(ctx context.Context, url string, body []byte, at
 		return core.TransportResult{
 			ErrorMessage: err.Error(),
 			Attempts:     attempts,
-		}
+		}, 0
 	}
 	defer resp.Body.Close()
 
@@ -149,7 +158,29 @@ func (t *HTTPTransport) execute(ctx context.Context, url string, body []byte, at
 		}
 	}
 
-	return result
+	return result, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+}
+
+// parseRetryAfter reads the header as whole seconds or as an HTTP date. A missing
+// or unreadable value is zero, which leaves the transport's own backoff in force.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter + time.Second
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil && at.After(now) {
+		return at.Sub(now)
+	}
+	return 0
 }
 
 // shouldRetry reports whether repeating the identical request can end
@@ -204,9 +235,8 @@ func (t *HTTPTransport) execute(ctx context.Context, url string, body []byte, at
 //     inline in the caller's request path. The decision below is shared; the
 //     budget spent on it is not.
 //
-// The 429 that DuckBug's rate limiter returns carries Retry-After, which this
-// transport does not read - backoffDelay decides on its own. Honouring it is a
-// separate change and has to land in all three SDKs together.
+// Retry-After changes the delay, never this decision: request waits at least that
+// long, and stops at once when the wait is longer than maxRetryAfter.
 func shouldRetry(result core.TransportResult) bool {
 	if result.ErrorMessage != "" {
 		return true
@@ -247,6 +277,13 @@ func sleepWithContext(ctx context.Context, delay time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+func maxDuration(left, right time.Duration) time.Duration {
+	if left > right {
+		return left
+	}
+	return right
 }
 
 func max(left, right int) int {

@@ -364,6 +364,7 @@ func (p *Pond) sanitizeURL(rawURL string) string {
 		return ""
 	}
 
+	trimmed = stripUserInfo(trimmed)
 	beforeFrag, frag, hasFrag := strings.Cut(trimmed, "#")
 	base, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
 	if !hasQuery || rawQuery == "" {
@@ -385,6 +386,24 @@ func (p *Pond) sanitizeURL(rawURL string) string {
 		buf.WriteString(frag)
 	}
 	return buf.String()
+}
+
+// stripUserInfo removes the user name and password from a URL authority.
+func stripUserInfo(rawURL string) string {
+	marker := strings.Index(rawURL, "//")
+	if marker < 0 || (marker > 0 && rawURL[marker-1] != ':') || strings.ContainsAny(rawURL[:marker], "/?#") {
+		return rawURL
+	}
+	start := marker + len("//")
+	end := len(rawURL)
+	if i := strings.IndexAny(rawURL[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	at := strings.LastIndexByte(rawURL[start:end], '@')
+	if at < 0 {
+		return rawURL
+	}
+	return rawURL[:start] + rawURL[start+at+1:]
 }
 
 func (p *Pond) sanitizeRawQuery(rawQuery string) (string, bool) {

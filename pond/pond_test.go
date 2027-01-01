@@ -377,3 +377,19 @@ func mustMap(t *testing.T, value any) map[string]any {
 	}
 	return mapped
 }
+
+func TestSanitizeURLRemovesUserInfo(t *testing.T) {
+	p := Ripple(nil)
+	for raw, want := range map[string]string{
+		"https://user:pass@example.com/a?x=1":         "https://example.com/a?x=1",
+		"https://user@example.com":                    "https://example.com",
+		"https://u:p@ss@example.com/a?token=t#f":      "https://example.com/a?token=***#f",
+		"//user:pass@example.com/a":                   "//example.com/a",
+		"https://example.com/@user?mail=a@b.c":        "https://example.com/@user?mail=a@b.c",
+		"/login?next=https://user:pass@example.com/a": "/login?next=https://user:pass@example.com/a",
+	} {
+		if got := p.SanitizeURL(raw); got != want {
+			t.Errorf("%q: got %q, want %q", raw, got, want)
+		}
+	}
+}
